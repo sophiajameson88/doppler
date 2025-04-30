@@ -3,17 +3,11 @@ pragma solidity ^0.8.13;
 
 import { Test } from "forge-std/Test.sol";
 import { TestERC20 } from "@v4-core/test/TestERC20.sol";
-import {
-    UniswapV2Locker,
-    PoolAlreadyInitialized,
-    NoBalanceToLock,
-    PoolNotInitialized,
-    SenderNotMigrator,
-    MinUnlockDateNotReached
-} from "src/UniswapV2Locker.sol";
+import { UniswapV2Locker } from "src/UniswapV2Locker.sol";
 import { UNISWAP_V2_FACTORY_MAINNET, UNISWAP_V2_ROUTER_MAINNET } from "test/shared/Addresses.sol";
 import { UniswapV2Migrator } from "src/UniswapV2Migrator.sol";
 import { Airlock } from "src/Airlock.sol";
+import { IUniswapV2Locker } from "src/interfaces/IUniswapV2Locker.sol";
 import { IUniswapV2Factory } from "src/interfaces/IUniswapV2Factory.sol";
 import { IUniswapV2Pair } from "src/interfaces/IUniswapV2Pair.sol";
 import { IUniswapV2Router02 } from "src/interfaces/IUniswapV2Router02.sol";
@@ -59,13 +53,13 @@ contract UniswapV2LockerTest is Test {
     function test_receiveAndLock_RevertsWhenPoolAlreadyInitialized() public {
         test_receiveAndLock_InitializesPool();
         vm.startPrank(address(migrator));
-        vm.expectRevert(PoolAlreadyInitialized.selector);
+        vm.expectRevert(IUniswapV2Locker.PoolAlreadyInitialized.selector);
         locker.receiveAndLock(address(pool), address(0xbeef));
     }
 
     function test_receiveAndLock_RevertsWhenNoBalanceToLock() public {
         vm.startPrank(address(migrator));
-        vm.expectRevert(NoBalanceToLock.selector);
+        vm.expectRevert(IUniswapV2Locker.NoBalanceToLock.selector);
         locker.receiveAndLock(address(pool), address(0xbeef));
     }
 
@@ -81,7 +75,7 @@ contract UniswapV2LockerTest is Test {
 
     function test_claimFeesAndExit_RevertsWhenMinUnlockDateNotReached() public {
         test_receiveAndLock_InitializesPool();
-        vm.expectRevert(MinUnlockDateNotReached.selector);
+        vm.expectRevert(IUniswapV2Locker.MinUnlockDateNotReached.selector);
         locker.claimFeesAndExit(address(pool));
     }
 
@@ -134,7 +128,7 @@ contract UniswapV2LockerTest is Test {
     }
 
     function test_claimFeesAndExit_RevertsWhenPoolNotInitialized() public {
-        vm.expectRevert(PoolNotInitialized.selector);
+        vm.expectRevert(IUniswapV2Locker.PoolNotInitialized.selector);
         vm.prank(address(0xb055));
         locker.claimFeesAndExit(address(0xbeef));
     }
