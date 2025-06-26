@@ -21,6 +21,9 @@ error PoolAlreadyInitialized();
 /// @notice Thrown when the pool is already exited
 error PoolAlreadyExited();
 
+/// @notice Thrown when the pool is locked but collect is called
+error PoolLockMismatch(address pool, bool isLocked);
+
 /// @notice Thrown when the current tick is not sufficient to migrate
 error CannotMigrateInsufficientTick(int24 targetTick, int24 currentTick);
 
@@ -47,12 +50,18 @@ struct InitData {
     int24 tickUpper;
     uint16 numPositions;
     uint256 maxShareToBeSold;
+    BeneficiaryData[] beneficiaries;
 }
 
 struct CallbackData {
     address asset;
     address numeraire;
     uint24 fee;
+}
+
+struct BeneficiaryData {
+    address beneficiary;
+    uint96 shares;
 }
 
 struct PoolState {
@@ -63,8 +72,10 @@ struct PoolState {
     uint16 numPositions;
     bool isInitialized;
     bool isExited;
+    bool isLocked;
     uint256 maxShareToBeSold;
     uint256 totalTokensOnBondingCurve;
+    BeneficiaryData[] beneficiaries;
 }
 
 struct LpPosition {
@@ -100,8 +111,21 @@ contract UniswapV3Initializer is IPoolInitializer, IUniswapV3MintCallback, Immut
         bytes calldata data
     ) external onlyAirlock returns (address pool) {
         InitData memory initData = abi.decode(data, (InitData));
-        (uint24 fee, int24 tickLower, int24 tickUpper, uint16 numPositions, uint256 maxShareToBeSold) =
-            (initData.fee, initData.tickLower, initData.tickUpper, initData.numPositions, initData.maxShareToBeSold);
+        (
+            uint24 fee,
+            int24 tickLower,
+            int24 tickUpper,
+            uint16 numPositions,
+            uint256 maxShareToBeSold,
+            BeneficiaryData[] memory beneficiaries
+        ) = (
+            initData.fee,
+            initData.tickLower,
+            initData.tickUpper,
+            initData.numPositions,
+            initData.maxShareToBeSold,
+            initData.beneficiaries
+        );
 
         require(maxShareToBeSold <= WAD, MaxShareToBeSoldExceeded(maxShareToBeSold, WAD));
         require(tickLower < tickUpper, InvalidTickRangeMisordered(tickLower, tickUpper));
@@ -129,6 +153,9 @@ contract UniswapV3Initializer is IPoolInitializer, IUniswapV3MintCallback, Immut
 
         try IUniswapV3Pool(pool).initialize(sqrtPriceX96) { } catch { }
 
+        // if there are any provided migrators, the pool will lock and stream to them instead
+        bool isLocked = beneficiaries.length != 0;
+
         getState[pool] = PoolState({
             asset: asset,
             numeraire: numeraire,
@@ -136,9 +163,11 @@ contract UniswapV3Initializer is IPoolInitializer, IUniswapV3MintCallback, Immut
             tickUpper: tickUpper,
             isInitialized: true,
             isExited: false,
+            isLocked: isLocked,
             numPositions: numPositions,
             maxShareToBeSold: maxShareToBeSold,
-            totalTokensOnBondingCurve: totalTokensOnBondingCurve
+            totalTokensOnBondingCurve: totalTokensOnBondingCurve,
+            beneficiaries: beneficiaries
         });
 
         (LpPosition[] memory lbpPositions, uint256 reserves) =
@@ -169,6 +198,8 @@ contract UniswapV3Initializer is IPoolInitializer, IUniswapV3MintCallback, Immut
         )
     {
         require(getState[pool].isExited == false, PoolAlreadyExited());
+        require(getState[pool].isLocked == false, PoolLockMismatch(pool, getState[pool].isLocked));
+
         getState[pool].isExited = true;
 
         token0 = IUniswapV3Pool(pool).token0();
@@ -213,6 +244,72 @@ contract UniswapV3Initializer is IPoolInitializer, IUniswapV3MintCallback, Immut
 
         ERC20(token0).safeTransfer(msg.sender, balance0);
         ERC20(token1).safeTransfer(msg.sender, balance1);
+    }
+
+    function collectFees(
+        address pool
+    ) external {
+        require(getState[pool].isExited == false, PoolAlreadyExited());
+        require(getState[pool].isLocked == true, PoolLockMismatch(pool, getState[pool].isLocked));
+
+        // TODO: abstract this logic to a seperate function?
+        token0 = IUniswapV3Pool(pool).token0();
+        token1 = IUniswapV3Pool(pool).token1();
+        int24 tickSpacing = IUniswapV3Pool(pool).tickSpacing();
+
+        address asset = getState[pool].asset;
+
+        bool isToken0 = asset == token0;
+
+        uint16 numPositions = getState[pool].numPositions;
+
+        uint256 numTokensToSell =
+            FullMath.mulDiv(getState[pool].totalTokensOnBondingCurve, getState[pool].maxShareToBeSold, WAD);
+        uint256 numTokensToBond = getState[pool].totalTokensOnBondingCurve - numTokensToSell;
+
+        (LpPosition[] memory lbpPositions, uint256 reserves) = calculateLogNormalDistribution(
+            getState[pool].tickLower, getState[pool].tickUpper, tickSpacing, isToken0, numPositions, numTokensToSell
+        );
+
+        lbpPositions[numPositions] = calculateLpTail(
+            numPositions,
+            getState[pool].tickLower,
+            getState[pool].tickUpper,
+            isToken0,
+            reserves,
+            numTokensToBond,
+            tickSpacing
+        );
+
+        uint256 fees0ToDistribute;
+        uint256 fees1ToDistribute;
+        (fees0ToDistribute, fees1ToDistribute) = collectPositionsMultiple(pool, lbpPositions, numPositions);
+
+        BeneficiaryData[] memory beneficiaries = getState[pool].beneficiaries;
+
+        uint256 amount0Distributed;
+        uint256 amount1Distributed;
+        address beneficiary;
+        for (uint256 i; i < beneficiaries.length; ++i) {
+            beneficiary = beneficiaries[i].beneficiary;
+            uint256 shares = beneficiaries[i].shares;
+
+            // Calculate share of fees for this beneficiary
+            uint256 amount0 = fees0ToDistribute * shares / WAD;
+            uint256 amount1 = fees1ToDistribute * shares / WAD;
+
+            amount0Distributed += amount0;
+            amount1Distributed += amount1;
+
+            if (i == beneficiaries.length - 1) {
+                // Distribute the remaining fees to the last beneficiary
+                amount0 += fees0ToDistribute > amount0Distributed ? fees0ToDistribute - amount0Distributed : 0;
+                amount1 += fees1ToDistribute > amount1Distributed ? fees1ToDistribute - amount1Distributed : 0;
+            }
+
+            ERC20(token0).safeTransfer(beneficiary, amount0);
+            ERC20(token1).safeTransfer(beneficiary, amount1);
+        }
     }
 
     function uniswapV3MintCallback(uint256 amount0Owed, uint256 amount1Owed, bytes calldata data) external {
@@ -383,6 +480,29 @@ contract UniswapV3Initializer is IPoolInitializer, IUniswapV3MintCallback, Immut
 
     function checkPoolParams(int24 tick, int24 tickSpacing) internal pure {
         if (tick % tickSpacing != 0) revert InvalidTickRange(tick, tickSpacing);
+    }
+
+    function collectPositionsMultiple(
+        address pool,
+        LpPosition[] memory newPositions,
+        uint16 numPositions
+    ) internal returns (uint256 fees0, uint256 fees1) {
+        for (uint256 i; i <= numPositions; i++) {
+            // you must poke the position via burning it to collecting fees
+            (posAmount0, posAmount1) =
+                IUniswapV3Pool(pool).burn(newPositions[i].tickLower, newPositions[i].tickUpper, 0);
+
+            (posFees0, posFees1) = IUniswapV3Pool(pool).collect(
+                address(this),
+                newPositions[i].tickLower,
+                newPositions[i].tickUpper,
+                type(uint128).max,
+                type(uint128).max
+            );
+
+            fees0 += posFees0;
+            fees1 += posFees1;
+        }
     }
 
     function burnPositionsMultiple(
